@@ -233,7 +233,7 @@ class Dates:
                     raise ValueError("not a mapping")
                 old = time.time() - 90 * 86400
                 self.d = {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 5 and isinstance(v[0], str) and v[1] >= old}
-            except (OSError, ValueError) as ex:
+            except (OSError, ValueError, TypeError) as ex:
                 aside = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
                 os.replace(path, aside)
                 print(f"mg_server: MG_DATES: {path} does not read ({ex}): moved to {aside}; the conversations it dated will be read again",
