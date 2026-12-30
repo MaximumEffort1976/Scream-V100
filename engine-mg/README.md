@@ -467,6 +467,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_PF_F16` | 0 (sm_61 only) | 1: the P100's f16 prompt `k_gemm` instead of the f32 `k_gemm32` (slow on GP104, comparison only) |
 | `MG_PF_DP4A` | 0 (off) | engine-mg P5000 build (`MG_P5000`): the Q4_K prompt products (`k_gemm32_dp4a`) on int8 activations + native DP4A instead of `k_gemm32`; only when `MG_PF_HALF=0`. **Lossy**: relative rms 3.59e-3-4.18e-3; standalone 19,968 x 6,656 x 1,024: 64.22 ms f32 vs 53.53 ms DP4A (~1.2x) |
 | `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 59 -> 100 tok/s, the same replies |
+| `MG_DATES` (server) | off | 1: one date per conversation and a time on each new user turn, fixed when first seen: midnight changes no prompt (#112) |
+| `MG_DATES_FILE` (server) | `~/.cache/mg_server/dates.json` | where `MG_DATES` keeps them (history hashes, no message text) |
 | `MG_NW` | 1 (cards with fewer than 56 SMs: 0) | the [writing kernels of 30 Dec](#writing-after-404-engines-ideas-30-dec-2026). 0: those of 22 Dec with their exchange and their drafter's block, and the model's bits of then |
 | `MG_JQ` | 1 | the windows' exchange as 15-bit integers. 0: the floats as they are. Counts only with `MG_NW=1` |
 | `MG_D2_NW` | 1 | 0: the drafter's block with the kernels of 22 Dec, the model with the new ones |
