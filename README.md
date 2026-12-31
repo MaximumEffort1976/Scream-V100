@@ -1,4 +1,4 @@
-> **Demo video:** [Mistral 5 Nano on Scream, 2x V100 (AI Lab)](https://youtu.be/y2gQx3do_F8)
+> **Demo video:** [Mistral 5 Nano on Scream, 2x V100 (AI Lab)](https://youtu.be/NueH32O8io4)
 
 <div align="center">
 
