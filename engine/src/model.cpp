@@ -4,6 +4,7 @@
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
+#include "tensor_convert.hpp"
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
@@ -552,8 +553,10 @@ struct Up {
             }
         } else if (t.type == T_BF16) {
             std::memcpy(h.data(), t.data, n * 2);
-        } else {
-            throw std::runtime_error(t.name + ": bf16 conversion supports F32, Q8_0 and BF16");
+        } else {   // any other type the reader knows (K-quants, Q5_1, ...): through f32 (Genius 2026-12-30, Tinfield Q5_K_M indexer)
+            std::vector<float> f(n);
+            fnx::conv::dequantize(t.type, t.data, n, f.data());
+            for (size_t i = 0; i < n; ++i) h[i] = f32_to_bf16(f[i]);
         }
         return put<uint16_t>(h.data(), h.size() * 2);
     }

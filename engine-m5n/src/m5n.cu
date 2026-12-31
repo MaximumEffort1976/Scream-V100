@@ -86,7 +86,7 @@ static const char* env(const char* k) { return std::getenv(k); }
 // M5N_PF_HALF: prompts read in FP16 (1) or FP32 (0, and unset). auto (run_server.sh): FP16 on sm_60 only, the other Pascal cards run it at 1/64
 static int pf_half_env() {
     const char* v = env("M5N_PF_HALF");
-    return !v ? 0 : !std::strcmp(v, "auto") ? (M5N_ARCH == 60) : atoi(v);
+    return !v ? 0 : !std::strcmp(v, "auto") ? (M5N_ARCH == 60 || M5N_ARCH >= 70) : atoi(v);
 }
 static int f2i(float f) { int i; std::memcpy(&i, &f, 4); return i; }
 static float bf2f_host(uint16_t u) { const uint32_t v = (uint32_t) u << 16; float f; std::memcpy(&f, &v, 4); return f; }
