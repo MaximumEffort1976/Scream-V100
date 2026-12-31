@@ -67,6 +67,7 @@ if [ "$V4X" = 1 ] && [ "$MODEL" != fnx ]; then
 fi
 ARCH=60
 [ "$P5000" = 1 ] && ARCH=61
+ARCH=${SCREAM_ARCH:-$ARCH}   # V100 (.209): SCREAM_ARCH=70
 if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$P5000" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-p5000}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 CARDS=2
 if [ "$V4X" = 1 ]; then B=${B_4X:-$HERE/build-4x}; CARDS=4; fi   # the 4-card proof of concept

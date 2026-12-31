@@ -158,6 +158,23 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
             for (int j = 0; j < 32; ++j) y[b * 32 + j] = d * (float) (int8_t) p[2 + j];
         }
         return;
+    case T_Q5_1:   // ggml dequantize_row_q5_1: blocks of d, m (f16), qh (u32), qs[16] (Genius 2026-12-30, Tinfield shexp down)
+        for (size_t b = 0; b < n / 32; ++b) {
+            const uint8_t* p = src + b * 24;
+            uint16_t dh, mh;
+            uint32_t qh;
+            std::memcpy(&dh, p, 2);
+            std::memcpy(&mh, p + 2, 2);
+            std::memcpy(&qh, p + 4, 4);
+            const float d = h2f(dh), m = h2f(mh);
+            for (int j = 0; j < 16; ++j) {
+                const int x0 = (p[8 + j] & 0xF) | (((qh >> j) << 4) & 0x10);
+                const int x1 = (p[8 + j] >> 4) | ((qh >> (j + 12)) & 0x10);
+                y[b * 32 + j] = d * (float) x0 + m;
+                y[b * 32 + j + 16] = d * (float) x1 + m;
+            }
+        }
+        return;
     case T_Q4_0:
         for (size_t b = 0; b < n / 32; ++b) {
             const uint8_t* p = src + b * 18;

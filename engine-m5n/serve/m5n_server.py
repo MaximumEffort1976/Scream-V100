@@ -27,6 +27,7 @@ client (our node and bridge) asks: /health (loaded: false while the engine loads
 import argparse
 import base64
 import codecs
+import collections
 import ctypes
 import json
 import os
@@ -466,6 +467,166 @@ STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0,
 TOTALS = {"prompt_tokens": 0, "prompt_seconds": 0.0, "cached_tokens": 0, "predicted": 0, "predicted_seconds": 0.0}
 LOCK = threading.Lock()
 
+# Speed-graph history, copied from Strata's serve/telemetry.py + server.py (_tok_s / _prefill_tok_s_mean):
+# sampled server-side once a second, last 60 samples, so the graphs survive a browser refresh like qwen4's.
+# Decode is a 2 s sliding-window rate; prefill is the cumulative mean over newly read tokens (n_done
+# excludes the cached prefix), frozen for the rest of the request while generating, 0.0 when idle.
+HISTORY = 60
+RATE_WINDOW_S = 2.0
+RATE_MIN_SPAN_S = 0.25
+SPEED_KEPT = 500
+MON_HIST = {"tok_s": collections.deque(maxlen=HISTORY), "prefill_tok_s_mean": collections.deque(maxlen=HISTORY),
+            "disk_read_mb": collections.deque(maxlen=HISTORY), "disk": {}}  # MiB/s, as Strata's telemetry._disk(); "disk": name -> deque of read rates
+SPEED_WIN = collections.deque(maxlen=SPEED_KEPT)  # completed requests: {"decode": tok/s, "prefill": tok/s}
+LIVE_RATE = {"tok_s": None, "prefill_tok_s_mean": None, "disk_read_mb": None, "disk_write_mb": None, "disks": {}}
+_DISK_PREV = None  # (time, {name: (read sectors, write sectors)}) from /proc/diskstats, whole disks only
+_DISK_SKIP = re.compile(r"(?:^|[a-z])\dp\d+$|^sd[a-z]+\d+$|^vd[a-z]+\d+$|^hd[a-z]+\d+$|^dm-\d+$|^loop\d+$|^ram\d+$")  # partitions (sda1, nvme0n1p1), device-mapper mirrors (dm-0) and loop/ram devices: counting them would double-count the whole disk
+_RATE_WIN = collections.deque()  # (time, n_decoded) samples while generating
+
+
+def _monitor_sample():
+    now = time.time()
+    st = dict(STATE)
+    generating = bool(st.get("busy")) and st.get("n_decoded", 0) > 0
+    reading = bool(st.get("busy")) and not st.get("n_decoded")
+    if generating:
+        _RATE_WIN.append((now, st["n_decoded"]))
+        while _RATE_WIN and now - _RATE_WIN[0][0] > RATE_WINDOW_S:
+            _RATE_WIN.popleft()
+        if len(_RATE_WIN) >= 2 and _RATE_WIN[-1][0] - _RATE_WIN[0][0] >= RATE_MIN_SPAN_S:
+            rate = (_RATE_WIN[-1][1] - _RATE_WIN[0][1]) / (_RATE_WIN[-1][0] - _RATE_WIN[0][0])
+        else:
+            rate = st["n_decoded"] / max(RATE_MIN_SPAN_S, now - st["t_start"]) if st.get("t_start") else 0.0
+        LIVE_RATE["tok_s"] = round(rate, 1)
+        MON_HIST["tok_s"].append(round(rate, 2))
+    else:
+        LIVE_RATE["tok_s"] = None
+        _RATE_WIN.clear()
+        MON_HIST["tok_s"].append(0.0)
+    if reading:
+        elapsed = now - st["t_start"] if st.get("t_start") else 0.0
+        LIVE_RATE["prefill_tok_s_mean"] = round(st["n_done"] / elapsed, 1) if st.get("n_done") and elapsed > 0 else None
+        MON_HIST["prefill_tok_s_mean"].append(round(st["n_done"] / elapsed, 2) if st.get("n_done") and elapsed > 0 else 0.0)
+    elif st.get("busy"):
+        # generating: the engine's prefill mean stays as it was when reading ended; the graph records 0.0
+        MON_HIST["prefill_tok_s_mean"].append(0.0)
+    else:
+        LIVE_RATE["prefill_tok_s_mean"] = None
+        MON_HIST["prefill_tok_s_mean"].append(0.0)
+    _disk_sample(now)
+    _sys_sample(now)
+
+
+def _disk_totals():
+    # {whole-disk name: (sectors read, sectors written)} from /proc/diskstats fields 6 / 10.
+    out = {}
+    with open("/proc/diskstats") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 10 and not _DISK_SKIP.search(p[2]):
+                out[p[2]] = (int(p[5]), int(p[9]))
+    return out
+
+
+def _disk_zero():
+    LIVE_RATE["disk_read_mb"] = LIVE_RATE["disk_write_mb"] = None
+    LIVE_RATE["disks"] = {}
+    MON_HIST["disk_read_mb"].append(0.0)
+    for dq in MON_HIST["disk"].values():
+        dq.append(0.0)
+
+
+def _disk_sample(now):
+    # Disk read/write rates (MiB/s, as Strata's telemetry), per whole disk from /proc/diskstats.
+    # The legacy disk_read_mb / disk_write_mb are the totals over all whole disks.
+    global _DISK_PREV
+    try:
+        totals = _disk_totals()
+    except (OSError, ValueError):
+        _disk_zero()
+        return
+    prev, _DISK_PREV = _DISK_PREV, (now, totals)
+    if prev is None or now <= prev[0]:
+        _disk_zero()
+        return
+    dt = now - prev[0]
+    disks, read, write = {}, 0.0, 0.0
+    for name, (r, w) in totals.items():
+        pr, pw = prev[1].get(name, (r, w))
+        rr, rw = round((r - pr) * 512 / dt / 2 ** 20, 2), round((w - pw) * 512 / dt / 2 ** 20, 2)
+        disks[name] = {"read": rr, "write": rw}
+        read += rr; write += rw
+        dq = MON_HIST["disk"].setdefault(name, collections.deque(maxlen=HISTORY))
+        dq.append(rr)
+    for name in list(MON_HIST["disk"]):
+        if name not in totals: del MON_HIST["disk"][name]  # a drive that disappeared: stop serialising its stale history every poll
+    LIVE_RATE["disks"] = disks
+    LIVE_RATE["disk_read_mb"] = round(read, 2)
+    LIVE_RATE["disk_write_mb"] = round(write, 2)
+    MON_HIST["disk_read_mb"].append(LIVE_RATE["disk_read_mb"])
+
+
+# RAM / VRAM / disk-space tiles (Genius 2026-12-30): sampled every 2 s by the monitor thread, never per poll.
+SYS = {"ram": None, "vram": None, "disk": None}
+_SYS_T = [0.0]
+
+
+def _sys_sample(now):
+    if now - _SYS_T[0] < 2.0:
+        return
+    _SYS_T[0] = now
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.split()[0]) * 1024
+        SYS["ram"] = {"total": mi["MemTotal"], "used": mi["MemTotal"] - mi["MemAvailable"], "cache": mi.get("Cached", 0)}
+    except Exception:
+        SYS["ram"] = None
+    try:
+        idx = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        cmd = ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total", "--format=csv,noheader,nounits"]
+        if idx:
+            cmd += ["-i", idx]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout
+        cards = []
+        for line in out.strip().splitlines():
+            i, name, u, t = [x.strip() for x in line.split(",")]
+            cards.append({"index": int(i), "name": name, "used": int(u) * 2 ** 20, "total": int(t) * 2 ** 20})
+        SYS["vram"] = {"cards": cards, "used": sum(c["used"] for c in cards), "total": sum(c["total"] for c in cards)} if cards else None
+    except Exception:
+        SYS["vram"] = None
+    try:
+        st = os.statvfs("/")
+        total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        SYS["disk"] = {"mount": "/", "total": total, "used": total - st.f_bfree * st.f_frsize, "free": free}
+    except Exception:
+        SYS["disk"] = None
+
+
+def _monitor_loop():
+    while True:
+        try:
+            _monitor_sample()
+        except Exception:  # a monitor must never take the server down
+            pass
+        time.sleep(1.0)
+
+
+def _speed_stats():
+    # One pass over SPEED_WIN (last SPEED_KEPT completed requests) for both the min/max window and the
+    # plain mean of the per-request t/s values -- the latter is not the token-weighted
+    # total-tokens/total-seconds the idle Speed card shows, so About's averages differ from the main
+    # card's idle numbers instead of repeating them to the decimal.
+    rng, mean = {}, {}
+    for key in ("decode", "prefill"):
+        v = [r[key] for r in list(SPEED_WIN) if r.get(key) not in (None, 0) and r[key] > 0]
+        rng[key] = {"min": min(v), "max": max(v), "n": len(v)} if v else None
+        mean[key] = round(sum(v) / len(v), 2) if v else None
+    return {"range": rng, "mean": mean}
+
+
 
 class Engine:
     def __init__(self):
@@ -665,6 +826,119 @@ class ChatStream:
         self.calls += 1
 
 
+# Slots tile (Genius 2026-12-30): the engine holds one live conversation; others wait parked in RAM (M5N_PARK_MIB).
+# The engine does not report its parked list, so the server mirrors it from the requests it sends: a prompt that carries
+# most of a known conversation's tokens is that conversation going on, anything else is a new one. Estimate only.
+CONVS = []   # dicts {"ids": [...], "tokens": n, "t": last used, "id": n}, most recent last
+_CONV_N = [0]
+PARK_MIB = int(os.environ.get("M5N_PARK_MIB", "8192"))
+
+
+def _common(a, b):
+    n = min(len(a), len(b)); i = 0; step = 4096
+    while i < n:
+        j = min(n, i + step)
+        if a[i:j] == b[i:j]:
+            i = j
+        else:
+            while i < j and a[i] == b[i]:
+                i += 1
+            return i
+    return n
+
+
+def _conv_touch(ids):
+    try:
+        ids = [t for t in ids if isinstance(t, int)]
+        best, bl = None, 0
+        for c in CONVS:
+            l = _common(c["ids"], ids)
+            if l > bl:
+                best, bl = c, l
+        if best is None or bl < 0.8 * len(best["ids"]):
+            _CONV_N[0] += 1
+            best = {"id": _CONV_N[0]}
+        else:
+            CONVS.remove(best)
+        best.update(ids=ids, tokens=len(ids), t=time.time())
+        CONVS.append(best)
+        # mirror the engine's budget: 10 KB a parked position; the oldest go first; nothing older than 6 h
+        now, kept, used = time.time(), [], 0
+        for c in reversed(CONVS):
+            cost = c["tokens"] * 10240 / 2 ** 20
+            if c is best or (now - c["t"] < 6 * 3600 and used + cost <= PARK_MIB):
+                kept.append(c)
+                if c is not best:
+                    used += cost
+        CONVS[:] = list(reversed(kept))[-12:]
+        return best
+    except Exception:
+        return None
+
+
+def _conv_done(c, total):
+    if c is not None:
+        c["tokens"] = total
+        c["t"] = time.time()
+
+
+def slots_data():
+    st = dict(STATE)
+    out = []
+    for c in reversed(CONVS):
+        out.append({"id": c["id"], "tokens": c["tokens"], "ago": round(time.time() - c["t"])})
+    if out:
+        live = out[0]
+        live["live"] = True
+        if st.get("busy"):
+            live["tokens"] = (st.get("n_cache", 0) + st.get("n_done", 0) if not st.get("n_decoded") else st.get("n_total", 0)) + st.get("n_decoded", 0)
+            live["ago"] = 0
+    return {"total": 1, "busy": bool(st.get("busy")), "ctx": A.ctx, "convs": out, "park_mib": PARK_MIB,
+            "park_used_mib": round(sum(c["tokens"] for c in out[1:]) * 10240 / 2 ** 20)}
+
+
+def monitor_data():
+    # The mini page's feed: STATE + TOTALS + identity, one JSON object per poll.
+    st, tot, ss = dict(STATE), dict(TOTALS), _speed_stats()
+    return {"ready": st.get("ready", False), "busy": st.get("busy", False),
+            "n_total": st.get("n_total", 0), "n_cache": st.get("n_cache", 0),
+            "n_done": st.get("n_done", 0), "n_decoded": st.get("n_decoded", 0),
+            "requests": st.get("requests", 0), "info": st.get("info", ""),
+            "alias": A.alias, "model": A.model, "ctx": A.ctx,
+            "drafter": "", "vision": bool(A.mmproj),
+            "prompt_tokens": tot.get("prompt_tokens", 0), "prompt_seconds": tot.get("prompt_seconds", 0.0),
+            "cached_tokens": tot.get("cached_tokens", 0), "predicted": tot.get("predicted", 0),
+            "draft_accepted": tot.get("draft_accepted", 0), "draft_offered": tot.get("draft_offered", 0),
+            "predicted_seconds": tot.get("predicted_seconds", 0.0),
+            "tok_s": LIVE_RATE["tok_s"], "prefill_tok_s_mean": LIVE_RATE["prefill_tok_s_mean"],
+            "disk_read_mb": LIVE_RATE["disk_read_mb"], "disk_write_mb": LIVE_RATE["disk_write_mb"],
+            "disks": LIVE_RATE.get("disks", {}),
+            "history": {"tok_s": list(MON_HIST["tok_s"]), "prefill_tok_s_mean": list(MON_HIST["prefill_tok_s_mean"]),
+                        "disk_read_mb": list(MON_HIST["disk_read_mb"]),
+                        "disk": {name: list(dq) for name, dq in list(MON_HIST["disk"].items())}},
+            "speed_range": ss["range"], "speed_mean": ss["mean"], "sys": dict(SYS), "slots": slots_data()}
+
+
+_MONITOR_HTML = None
+_MONITOR_MTIME = None
+
+
+def render_monitor():
+    """The monitor page, read from monitor.html beside this server (re-read when its mtime changes, so editing
+    the page needs no restart: the server keeps running, the browser just refreshes)."""
+    global _MONITOR_HTML, _MONITOR_MTIME
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor.html")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return _MONITOR_HTML or ""
+    if _MONITOR_HTML is None or mtime != _MONITOR_MTIME:
+        with open(path, encoding="utf-8") as f:
+            _MONITOR_HTML = f.read()
+        _MONITOR_MTIME = mtime
+    return _MONITOR_HTML
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -703,6 +977,10 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/monitor/data" and not A.no_webui:
+            return self._send(200, monitor_data())
+        if path in ("/", "/monitor") and not A.no_webui:
+            return self._send(200, render_monitor(), "text/html; charset=utf-8")
         if path == "/health":
             if not STATE["ready"]:
                 return self._send(503, {"status": "loading", "loaded": False, "error": {"message": "Loading model", "code": 503}})
@@ -797,6 +1075,7 @@ class H(BaseHTTPRequestHandler):
                 service()
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=n_ids, n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
+            _conv = _conv_touch(ids)
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
@@ -862,6 +1141,7 @@ class H(BaseHTTPRequestHandler):
                 raise ClientDisconnected
             # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <acc> <off> <reused>
             n, prompt_ms, decode_ms, fin, reused = int(done[1]), float(done[3]), float(done[4]), done[5], int(done[8])
+            _conv_done(_conv, n_ids + n)
             finish = "tool_calls" if calls else ("stop" if fin == "stop" else "length" if fin == "length" else "stop")
             read = n_ids - reused
             timings = {"prompt_n": read, "cache_n": reused, "prompt_ms": prompt_ms, "prompt_per_second": read / max(prompt_ms / 1000, 1e-9),
@@ -874,6 +1154,8 @@ class H(BaseHTTPRequestHandler):
             TOTALS["cached_tokens"] += reused
             TOTALS["predicted"] += n
             TOTALS["predicted_seconds"] += decode_ms / 1000
+            SPEED_WIN.append({"decode": n / (decode_ms / 1000) if decode_ms > 0 and n > 0 else None,
+                              "prefill": read / (prompt_ms / 1000) if prompt_ms > 0 and read > 0 else None})
             print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
                   f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
@@ -936,6 +1218,8 @@ if __name__ == "__main__":
     if A.mmproj:
         VIS = Vis()
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
+    if not A.no_webui:  # the monitor page at / and /monitor; --no-webui turns it off
+        threading.Thread(target=_monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((A.host, A.port), H)
     srv.daemon_threads = True
     print(f"m5n_server: {A.alias} on {A.host}:{A.port}, ctx {A.ctx}", file=sys.stderr, flush=True)

@@ -238,7 +238,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                     if constexpr (H16) acc = fmaf(sc[q] * xd[k][ch / 4], dot8h(u[q], *reinterpret_cast<const uint4*>(&xq[k][ch * 8])), acc);
                     else acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i<hc_x(T)>(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xfu << (lane & ~(H_TPRD - 1)), acc, o);   // only the 4 lanes of the row: lanes past the rows skip this, and on Volta a full mask hangs (Genius 2026-12-30)
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         } else {
@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                     acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
                            bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xfu << (lane & ~(H_TPRD - 1)), acc, o);   // only the 4 lanes of the row: lanes past the rows skip this, and on Volta a full mask hangs (Genius 2026-12-30)
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         }

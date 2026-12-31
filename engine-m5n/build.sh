@@ -14,14 +14,14 @@
 # registers over a whole kernel where sassfix.py finds no free ones, and sets reuse flags ptxas left out. M5N_SASSFIX=0, or no python3: plain nvcc. SASSFIX=FILE: the tool's place.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-P5000=0
-if [ "${1:-}" = "--p5000" ]; then P5000=1; shift; fi
-if [ "$P5000" = 1 ]; then OUT=${1:-$D/build-p5000/m5n}; else OUT=${1:-$D/m5n}; fi
-if [ "$P5000" = 1 ]; then ARCH=sm_61; fi
+P5000=0; V100=0
+if [ "${1:-}" = "--p5000" ]; then P5000=1; shift; elif [ "${1:-}" = "--v100" ]; then V100=1; shift; fi
+if [ "$P5000" = 1 ]; then OUT=${1:-$D/build-p5000/m5n}; elif [ "$V100" = 1 ]; then OUT=${1:-$D/build-v100/m5n}; else OUT=${1:-$D/m5n}; fi
+if [ "$P5000" = 1 ]; then ARCH=sm_61; elif [ "$V100" = 1 ]; then ARCH=sm_70; CXX=${CXX:-g++-12}; fi
 P5000_DEF=; if [ "$P5000" = 1 ]; then P5000_DEF=-DM5N_P5000=1; fi
 mkdir -p "$(dirname "$OUT")"
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
-[ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
+[ "$(avail)" -lt "${M5N_BUILD_MIN_RAM:-8}" ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}
 ARCH=${ARCH:-sm_60}
 [[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default) or sm_61"; exit 1; }
@@ -52,7 +52,7 @@ rm -f "$OUT.new"
 (renice -n 5 $BASHPID > /dev/null; steps > "$OUT.log" 2>&1) &
 P=$!
 while kill -0 $P 2>/dev/null; do
-  if [ "$(avail)" -lt 20 ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi
+  if [ "$(avail)" -lt "${M5N_BUILD_STOP_RAM:-4}" ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi
   sleep 2
 done
 wait $P || echo "build: failed, see $OUT.log"
