@@ -1,3 +1,5 @@
+> **Demo video:** [Mistral 5 Nano on Scream, 2x V100 (AI Lab)](https://youtu.be/y2gQx3do_F8)
+
 <div align="center">
 
 # 😱 Scream P100
