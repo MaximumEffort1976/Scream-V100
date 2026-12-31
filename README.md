@@ -1,3 +1,5 @@
+> **Demo video:** [Mistral 5 Nano on Scream, 2x V100 (AI Lab)](https://youtu.be/y2gQx3do_F8)
+
 > **V100 port (this fork):** see [V100.md](V100.md). Verified only with Mistral 5 Nano so far, ~186 tok/s average and 272 tok/s peak decode on 2x V100.
 
 <div align="center">
